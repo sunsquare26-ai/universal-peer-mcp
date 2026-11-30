@@ -48,11 +48,11 @@ else if (command === "status") {
 }
 else if (command === "open") {
   // M5: reopen a registered peer's session in this terminal (src/core/open.mjs).
-  const { planOpen, runOpen } = await import("./core/open.mjs");
+  const { OPEN_OPTIONS, planOpen, printableOpen, runOpen } = await import("./core/open.mjs");
   const args = process.argv.slice(3); const option = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
   try {
     const plan = await planOpen(args[0], { binDir: commandDir(), claude: option("--claude"), codex: option("--codex"), cwd: option("--cwd"), permissionFlag: option("--permission-mode") });
-    if (args.includes("--print")) process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+    if (args.includes("--print")) process.stdout.write(`${JSON.stringify(printableOpen(plan, { options: Object.fromEntries(OPEN_OPTIONS.map((name) => [name, option(name)])) }), null, 2)}\n`);
     else { process.stderr.write(`universal-peer: opening ${plan.alias} (${plan.kind}) in ${plan.cwd}\n`); process.exitCode = await runOpen(plan); }
   } catch (error) { process.stderr.write(`${JSON.stringify({ ok: false, code: typeof error?.code === "string" ? error.code : "FAILED", message: String(error?.message ?? error).slice(0, 500) })}\n`); process.exitCode = 1; }
 }
