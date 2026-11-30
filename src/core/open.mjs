@@ -109,6 +109,34 @@ export async function planOpen(alias, { root = statePaths().root, binDir, claude
   return buildOpenCommand({ alias, peer, root: paths.root, binDir, claudeBin, codexBin, cwd: threadCwd, permissionFlag, environment });
 }
 
+// What `open --print` shows. Measured: asked "give me the command to reopen this session and its
+// Codex partner", sessions read the --print JSON and retyped it by hand. Some wrote `claude --resume …`
+// with the bare name from PATH instead of the absolute argv[0], and those sessions came back
+// misopened (target_resolve_failed argv_executable_mismatch), so their doorbells failed until the
+// owner reopened them a second time. The ones that kept the absolute path came back as peers.
+// So the plan now leads with the line to type (`run`), and carries a copy-paste `shell` line built
+// from the same argv, so nobody has to translate JSON into a command again.
+const SHELL_SAFE = /^[A-Za-z0-9_\/.,:=@%+-]+$/;
+export function shellQuote(value) { const s = String(value); return s !== "" && SHELL_SAFE.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`; }
+// The options open was given are carried into `run`, so the line it recommends plans the same command
+// (Codex review r1: `--permission-mode plan --print` otherwise recommended a line that opens `default`).
+export const OPEN_OPTIONS = ["--claude", "--codex", "--cwd", "--permission-mode"];
+export function printableOpen(plan, { options = {} } = {}) {
+  const given = OPEN_OPTIONS.filter((name) => typeof options[name] === "string").flatMap((name) => [name, shellQuote(options[name])]);
+  // Every variable exactly as runOpen sets it, PATH included: rebuilding PATH from "$PATH" adds the
+  // current directory when the caller's PATH is empty (Codex review r1, P1).
+  const assignments = Object.entries(plan.env ?? {}).map(([name, value]) => `${name}=${shellQuote(value)}`);
+  const shell = [`cd ${shellQuote(plan.cwd)}`, [...assignments, ...plan.argv.map(shellQuote)].join(" ")].join(" && ");
+  return {
+    run: ["universal-peer-mcp", "open", plan.alias, ...given].join(" "),
+    note: plan.appServer
+      ? "Give the owner the run line: it also starts the Codex app server when nothing answers on its socket, and waits for it. The shell line does not; paste it unchanged only while the app server is up (otherwise first: " + plan.appServer.start.map(shellQuote).join(" ") + "). Keep the flags as they are: without --remote unix:// the thread cannot be rung."
+      : "Give the owner the run line. If the shell line is used instead, paste it unchanged: argv[0] must stay this absolute path and --permission-mode must stay — a bare `claude` or a dropped mode opens a session that cannot be rung (argv_executable_mismatch / permission_mode_unproven).",
+    shell,
+    ...plan
+  };
+}
+
 // Runs the planned command in this terminal and returns its exit code. stdio is inherited: the
 // session takes over the pane exactly as if the line had been typed.
 export async function runOpen(plan, { spawn = Bun.spawn } = {}) {
