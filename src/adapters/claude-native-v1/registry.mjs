@@ -107,7 +107,9 @@ function readerOptions(options) {
 // exact-match path and the succession path cannot drift apart about what "live" means.
 async function liveRows({ sessionsDir, startReader, uidReader }, accept) {
   const rows = [];
-  for (const name of await fsp.readdir(sessionsDir)) {
+  const names = await fsp.readdir(sessionsDir);
+  forgetSessionRowsGoneFrom(sessionsDir, names);
+  for (const name of names) {
     if (!/^\d+\.json$/.test(name)) continue;
     try {
       const file = path.join(sessionsDir, name);
@@ -120,15 +122,72 @@ async function liveRows({ sessionsDir, startReader, uidReader }, accept) {
       // mode can still prove about a file we do not own is that no other account can rewrite it,
       // and rewriting it is the whole attack — a row another account can edit points this resolver
       // at a socket of its choosing. So group and other write are refused and read is not.
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) continue;
-      const row = JSON.parse(await fsp.readFile(file, "utf8"));
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) { forgetSessionRow(file); continue; }
+      const text = await fsp.readFile(file, "utf8");
+      let row; let recovered = false;
+      try { row = JSON.parse(text); } catch (error) { row = recallSessionRow(file, text); if (!row) throw error; recovered = true; }
+      if (!recovered) noteParsedRow(file, row);
       if (!accept(row)) continue;
-      if (typeof row.procStart !== "string" || uidReader(row.pid) !== process.getuid() || normalizeProcStart(startReader(row.pid)) !== normalizeProcStart(row.procStart)) continue;
-      rows.push({ row, file });
+      if (typeof row.procStart !== "string" || uidReader(row.pid) !== process.getuid() || normalizeProcStart(startReader(row.pid)) !== normalizeProcStart(row.procStart)) { forgetSessionRow(file); continue; }
+      rememberSessionRow(file, row);
+      rows.push(recovered ? { row, file, recovered } : { row, file });
     } catch {}
   }
   return rows;
 }
+
+// The last row each file held that parsed, so one bad write does not end a session. Measured: the
+// disk filled while a session that had been reachable for days was busy; Claude Code rewrote its
+// row in that minute and the file stayed unparsable after the space came back. From then on nothing
+// could reach it or be sent from it, and registering again was refused for the same row — the owner
+// had to close the session and reopen it by hand.
+//
+// A remembered row stands in for an unparsable file only when the file is still one the strict
+// checks accept (ours, not writable by others — checked before reading), the broken text begins
+// exactly as the remembered row does through its session id — `{"pid":<pid>,"sessionId":"<id>"`,
+// the compact form Claude Code writes — and names no other pid or session id after that (so a row
+// cut short, or with bytes left over, is the same session; a new id torn mid-write in front of the
+// old row, or a session that moved to a new id and then broke its row, is not), and the caller then
+// makes every check it makes of a parsed row: the pid's live start time is the one the remembered
+// row recorded, and for a target, the 0600 key file still matches. A row is remembered only after
+// it passed those checks itself, and forgotten as soon as its file is refused any other way
+// (malformed, foreign, writable by others, gone). It lives only in this process's memory: a
+// restarted daemon has to see the row whole again first.
+const LAST_GOOD_ROWS = new Map();
+const MAX_LAST_GOOD_ROWS = 256;
+function rememberable(file, row) {
+  return Boolean(row) && typeof row === "object" && Number.isInteger(row.pid) && path.basename(file) === `${row.pid}.json`
+    && typeof row.sessionId === "string" && typeof row.procStart === "string";
+}
+export function rememberSessionRow(file, row) {
+  if (!rememberable(file, row)) { forgetSessionRow(file); return; }
+  LAST_GOOD_ROWS.delete(file);
+  LAST_GOOD_ROWS.set(file, structuredClone(row));
+  while (LAST_GOOD_ROWS.size > MAX_LAST_GOOD_ROWS) LAST_GOOD_ROWS.delete(LAST_GOOD_ROWS.keys().next().value);
+}
+export function forgetSessionRow(file) { LAST_GOOD_ROWS.delete(file); }
+// A session that ended took its row with it; its memory goes with the listing that no longer has it,
+// so ended sessions cannot pile up and push out one that is still in use.
+function forgetSessionRowsGoneFrom(directory, names) {
+  const present = new Set(names);
+  for (const file of LAST_GOOD_ROWS.keys()) if (path.dirname(file) === directory && !present.has(path.basename(file))) LAST_GOOD_ROWS.delete(file);
+}
+// Any whole row read from the file that is not the remembered one (another session id, another
+// process, or not a row at all) ends the memory, whether or not the caller goes on to use it.
+export function noteParsedRow(file, row) {
+  const kept = LAST_GOOD_ROWS.get(file);
+  if (kept && !(rememberable(file, row) && row.sessionId === kept.sessionId && row.procStart === kept.procStart)) forgetSessionRow(file);
+}
+export function recallSessionRow(file, text) {
+  const row = LAST_GOOD_ROWS.get(file);
+  if (!row || typeof text !== "string") return null;
+  const head = `{"pid":${row.pid},"sessionId":${JSON.stringify(row.sessionId)}`;
+  if (!text.startsWith(head)) return null;
+  const rest = text.slice(head.length);
+  if (rest.includes('"pid"') || rest.includes('"sessionId"')) return null;
+  return structuredClone(row);
+}
+export function forgetSessionRows() { LAST_GOOD_ROWS.clear(); }
 
 // The rows a successor could come from: a live session of this product, on this protocol, with the
 // features this build needs, in the directory the operator's table recorded, and not already the id
@@ -177,7 +236,7 @@ function successionRefusal(diagnostic, expected, rows) {
   return `target session ${expected.sessionId} is not live and no live session proves it resumed it. live in this lane: ${listed}. to repair by hand, set this alias's sessionId in targets.json to the id of the session you meant`;
 }
 
-async function verifyCandidate({ row, file }, expected, { startReader }, options) {
+async function verifyCandidate({ row, file, recovered = false }, expected, { startReader }, options) {
   // The row was rendered by the session that wrote it and is compared against a rendering made
   // here; only the squeezed form of either is the fact. It is squeezed once and it is the
   // squeezed one that travels, so every later check — the key file, the argv proof, the
@@ -200,7 +259,8 @@ async function verifyCandidate({ row, file }, expected, { startReader }, options
     sessionId: row.sessionId, cwd: actualCwd, pid: row.pid, procStart: recordedStart,
     socketPath: socket, token: key.peerToken, permission, peerFeatures: row.peerFeatures,
     observedDisplayName: typeof row.name === "string" ? row.name : null,
-    expectedDisplayName: expected.expectedDisplayName, registryPath: file
+    expectedDisplayName: expected.expectedDisplayName, registryPath: file,
+    ...(recovered ? { rowRecovered: true } : {})
   };
 }
 
