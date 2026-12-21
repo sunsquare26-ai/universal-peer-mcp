@@ -48,13 +48,16 @@ else if (command === "status") {
 }
 else if (command === "open") {
   // M5: reopen a registered peer's session in this terminal (src/core/open.mjs).
-  const { planOpen, runOpen } = await import("./core/open.mjs");
+  const { planNewSession, planOpen, runOpen } = await import("./core/open.mjs");
   const args = process.argv.slice(3); const option = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
   try {
-    const plan = await planOpen(args[0], { binDir: commandDir(), claude: option("--claude"), codex: option("--codex"), cwd: option("--cwd"), permissionFlag: option("--permission-mode") });
+    // `open --new <alias>`: a fresh Claude session that registers itself as <alias> (src/core/open.mjs).
+    const plan = args[0] === "--new"
+      ? await planNewSession(args[1], { binDir: commandDir(), claude: option("--claude"), cwd: option("--cwd"), permissionFlag: option("--permission-mode") })
+      : await planOpen(args[0], { binDir: commandDir(), claude: option("--claude"), codex: option("--codex"), cwd: option("--cwd"), permissionFlag: option("--permission-mode") });
     if (args.includes("--print")) process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
-    else { process.stderr.write(`universal-peer: opening ${plan.alias} (${plan.kind}) in ${plan.cwd}\n`); process.exitCode = await runOpen(plan); }
+    else { process.stderr.write(plan.new ? `universal-peer: opening a new ${plan.kind} session ${plan.sessionId} as ${plan.alias} in ${plan.cwd} (${plan.argv[plan.argv.indexOf("--permission-mode") + 1]}); it registers itself first\n` : `universal-peer: opening ${plan.alias} (${plan.kind}) in ${plan.cwd}\n`); process.exitCode = await runOpen(plan); }
   } catch (error) { process.stderr.write(`${JSON.stringify({ ok: false, code: typeof error?.code === "string" ? error.code : "FAILED", message: String(error?.message ?? error).slice(0, 500) })}\n`); process.exitCode = 1; }
 }
 else if (command === "doctor") { const { doctor } = await import("./doctor.mjs"); process.stdout.write(`${JSON.stringify(await doctor(), null, 2)}\n`); }
-else { process.stderr.write("usage: universal-peer-mcp [serve [--enable milestone] [--enable code-review]|setup [--state dir] [--bin-dir dir] [--yes]|status [--json]|open <alias> [--print]|doctor|trace <id> [--ledger f]|stats [--days n] [--ledger f]|doorbell --thread <uuid> --message-id <uuid> [--alias a]|body-dispose --seq <n> --disposition processed|discard|register --alias <name> [--replace]|unregister --alias <name>|peers|whoami|post --to a[,b] --body-file f|inbox|inbox-ack --message-id <id>]\n"); process.exitCode = 2; }
+else { process.stderr.write("usage: universal-peer-mcp [serve [--enable milestone] [--enable code-review]|setup [--state dir] [--bin-dir dir] [--yes]|status [--json]|open <alias> [--print]|open --new <alias> [--cwd dir] [--permission-mode bypassPermissions|default] [--print]|doctor|trace <id> [--ledger f]|stats [--days n] [--ledger f]|doorbell --thread <uuid> --message-id <uuid> [--alias a]|body-dispose --seq <n> --disposition processed|discard|register --alias <name> [--replace]|unregister --alias <name>|peers|whoami|post --to a[,b] --body-file f|inbox|inbox-ack --message-id <id>]\n"); process.exitCode = 2; }

@@ -29,6 +29,7 @@ Then, from any session or terminal, with no environment variable and no long pat
 | `universal-peer-mcp inbox-ack --message-id <id>` | Mark processed, once. |
 | `universal-peer-mcp status` | Who is running, what is unprocessed, which doorbells did not reach anyone, what needs a hand. |
 | `universal-peer-mcp open <alias>` | Reopen that session in this terminal with its registered id, permission mode and peer settings. |
+| `universal-peer-mcp open --new <alias> [--cwd <dir>] [--permission-mode bypassPermissions]` | Start a new Claude session in this terminal that registers itself as `<alias>` (which must not be taken). Opens prompting (`default`) unless a mode is given. |
 
 Nobody waits in silence:
 
