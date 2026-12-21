@@ -23,7 +23,16 @@ export async function backupArchives({ directory, destination, exec = run }) {
   const manifests = await readManifests(directory);
   const days = [...manifests.keys()].sort();
   const invalid = [];
-  for (const day of days) { const checked = await verifyArchive(directory, day); if (!checked.ok) invalid.push({ day, reason: checked.reason }); }
+  // A copy that cannot even be read back (its .jsonl.gz gone, a manifest that is not JSON) is an
+  // invalid archive like one whose digest differs, not a failure to reach the destination: it is
+  // reported as such, so maintenance alarms on it at once instead of counting it as a disk that did
+  // not answer (Codex review r1 of the backup alarm streak), and the other days are still copied.
+  for (const day of days) {
+    let checked;
+    try { checked = await verifyArchive(directory, day); }
+    catch (error) { checked = { ok: false, reason: `unreadable:${typeof error?.code === "string" && /^[A-Z0-9_]{1,32}$/.test(error.code) ? error.code : "FAILED"}` }; }
+    if (!checked.ok) invalid.push({ day, reason: checked.reason });
+  }
   const good = days.filter((day) => !invalid.some((x) => x.day === day));
   if (REMOTE.test(destination)) {
     // rsync with a fixed argv, no shell. --ignore-existing: a file already there is never replaced.
@@ -45,17 +54,25 @@ export async function backupArchives({ directory, destination, exec = run }) {
   const stat = await fsp.stat(destination).catch(() => null);
   if (!stat?.isDirectory()) return { configured: true, remote: false, copied: 0, invalid, error: "DESTINATION_MISSING" };
   let copied = 0; const conflicts = [];
-  for (const day of good) {
-    for (const name of Object.values(archiveNames(day))) {
-      const source = await fsp.readFile(path.join(directory, name));
-      const target = path.join(destination, name);
-      const existing = await fsp.readFile(target).catch(() => null);
-      if (existing) { if (sha256(existing) !== sha256(source)) conflicts.push(name); continue; }
-      const temp = `${target}.${process.pid}.tmp`;
-      await fsp.writeFile(temp, source, { mode: 0o600, flag: "wx" });
-      await fsp.rename(temp, target);
-      if (sha256(await fsp.readFile(target)) !== sha256(source)) conflicts.push(name); else copied += 1;
+  // A copy that fails part-way (the volume refusing a write, EPERM) is returned as an error beside
+  // what was already found, as the remote branch does: thrown, it took the invalid days and the
+  // conflicts with it, and maintenance could not alarm on them at once (Codex review r2).
+  try {
+    for (const day of good) {
+      for (const name of Object.values(archiveNames(day))) {
+        const source = await fsp.readFile(path.join(directory, name));
+        const target = path.join(destination, name);
+        const existing = await fsp.readFile(target).catch(() => null);
+        if (existing) { if (sha256(existing) !== sha256(source)) conflicts.push(name); continue; }
+        const temp = `${target}.${process.pid}.tmp`;
+        await fsp.writeFile(temp, source, { mode: 0o600, flag: "wx" });
+        await fsp.rename(temp, target);
+        if (sha256(await fsp.readFile(target)) !== sha256(source)) conflicts.push(name); else copied += 1;
+      }
     }
+  } catch (error) {
+    const code = typeof error?.code === "string" && /^[A-Z0-9_]{1,32}$/.test(error.code) ? error.code : "COPY_FAILED";
+    return { configured: true, remote: false, copied, invalid, conflicts, error: code };
   }
   return { configured: true, remote: false, copied, invalid, conflicts };
 }
