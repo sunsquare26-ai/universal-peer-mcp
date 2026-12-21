@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -107,6 +108,45 @@ export async function planOpen(alias, { root = statePaths().root, binDir, claude
   const codexBin = firstExecutable([codex, environment.UNIVERSAL_PEER_CODEX_BIN, "/opt/homebrew/bin/codex", "/usr/local/bin/codex", ...onPath("codex", environment)]);
   const threadCwd = peer.kind === "codex" ? (cwd ?? codexThreadCwd(peer.threadId, codexHome ? { codexHome } : {})) : null;
   return buildOpenCommand({ alias, peer, root: paths.root, binDir, claudeBin, codexBin, cwd: threadCwd, permissionFlag, environment });
+}
+
+// `open --new <alias>`: a fresh Claude session that joins as <alias> by itself.
+//
+// Measured in use: owners kept asking a session to "make the command that opens a new session in
+// bypass mode, connected to the peer network", and each time a session hand-wrote a launcher with a
+// fresh id, the absolute claude path, the mode, and a first prompt telling the new session to
+// `register --alias … --replace`. This is that launcher, once, with the parts those got wrong left out:
+//   - The alias must be free. Reopening a registered alias is `open <alias>`; moving one to a new
+//     session is the owner's `register --replace` from inside it, never something a launcher does.
+//     The first prompt registers without --replace, so an alias taken between plan and register is
+//     refused by the daemon, not moved.
+//   - The mode is what the owner typed. Without --permission-mode the session opens prompting
+//     ("default"); bypass only when the owner asks for it on this line.
+//   - argv[0] is absolute and the mode explicit, as for every Claude peer (see above).
+// Registration itself is still done by the new session from its own shell, which is what proves it.
+export const NEW_SESSION_FLAGS = new Set(["bypassPermissions", ...PROMPTING_FLAGS]);
+export function newSessionPrompt(alias) {
+  return `Universal peer: first run \`universal-peer-mcp register --alias ${alias}\`, then check with \`universal-peer-mcp whoami\` that it says authenticated, and report the result in one line. If registration is refused, say why and do not use --replace. Then wait for instructions.`;
+}
+export function buildNewSessionCommand({ alias, cwd, sessionId, root, binDir, claudeBin, permissionFlag = null, environment = process.env }) {
+  if (typeof alias !== "string" || !ALIAS.test(alias)) throw coded("OPEN_USAGE", "usage: open --new <alias> [--cwd <dir>] [--permission-mode <flag>] [--print] [--claude <path>]");
+  requireUuid(sessionId, "sessionId");
+  const flag = permissionFlag ?? "default";
+  if (!NEW_SESSION_FLAGS.has(flag)) throw coded("OPEN_PERMISSION_UNKNOWN", `--permission-mode must be one of: ${[...NEW_SESSION_FLAGS].join(", ")}`);
+  if (!claudeBin) throw coded("OPEN_CLAUDE_NOT_FOUND", "no absolute claude executable found; pass --claude <absolute path>");
+  const env = { [STATE_DIR_ENV]: root, PATH: [binDir, environment.PATH].filter(Boolean).join(":") };
+  return { alias, kind: "claude", new: true, cwd, sessionId, argv: [claudeBin, "--session-id", sessionId, "--name", alias, "--permission-mode", flag, newSessionPrompt(alias)], env };
+}
+
+export async function planNewSession(alias, { root = statePaths().root, binDir, claude = null, cwd = null, permissionFlag = null, environment = process.env, sessionId = crypto.randomUUID() } = {}) {
+  if (typeof alias !== "string" || !ALIAS.test(alias)) throw coded("OPEN_USAGE", "usage: open --new <alias> [--cwd <dir>] [--permission-mode <flag>] [--print] [--claude <path>]");
+  const paths = statePaths(root);
+  const targets = await readJson(paths.targets); const codexPeers = await readJson(codexPeersPath(paths.root));
+  if (Object.hasOwn(targets, alias) || Object.hasOwn(codexPeers, alias)) throw coded("OPEN_NEW_ALIAS_TAKEN", `${alias} is already registered; reopen it with: universal-peer-mcp open ${alias} — or pick another name for the new session`);
+  const folder = cwd ?? process.cwd();
+  if (typeof folder !== "string" || !path.isAbsolute(folder) || !fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) throw coded("OPEN_CWD_MISSING", "--cwd must be an existing absolute directory");
+  const claudeBin = firstExecutable([claude, environment.UNIVERSAL_PEER_CLAUDE_BIN, path.join(os.homedir(), ".local", "bin", "claude"), ...onPath("claude", environment)]);
+  return buildNewSessionCommand({ alias, cwd: folder, sessionId, root: paths.root, binDir, claudeBin, permissionFlag, environment });
 }
 
 // Runs the planned command in this terminal and returns its exit code. stdio is inherited: the

@@ -20,7 +20,18 @@ export function maintenanceConfig(env = process.env) {
   };
 }
 
-export async function runMaintenance({ root, store, alerts, now = Date.now(), config = maintenanceConfig(), backup = backupArchives }) {
+// A backup that cannot be written is alarmed only once it has failed this many hourly runs in a row
+// (about three hours with nothing landing). Measured 2026-12-14..21: the external backup volume
+// refused the daemon now and then (EPERM), and the first refusal each day raised backup_failed
+// (alerts 12-14 10:49Z, 12-16 16:49Z, 12-17 .. 12-21 00:49-01:49Z — seven in a week) while every
+// day's archive was on the volume by the evening run: the owner was told every morning that a backup
+// had failed that had not. A run that fails and is then followed by one that copies is not a failed
+// backup. What the files say is never delayed: an archive that does not verify, or a destination
+// file that differs, alarms on the run that sees it. Without a streak (a caller that keeps none) every
+// failure alarms, as before.
+export const BACKUP_ALARM_AFTER_FAILURES = 4;
+
+export async function runMaintenance({ root, store, alerts, now = Date.now(), config = maintenanceConfig(), backup = backupArchives, backupStreak = null }) {
   const directory = path.join(root, ARCHIVE_DIRNAME);
   const report = { at: new Date(now).toISOString(), archived: [], late: [], expiry: null, backup: null, errors: [] };
   const alarm = async (kind, key, code) => { try { await alerts?.raise({ kind, key, code }); } catch {} };
@@ -46,10 +57,20 @@ export async function runMaintenance({ root, store, alerts, now = Date.now(), co
   try { report.orphans = await sweepOrphanBodies({ root, store, alerts, now }); }
   catch (error) { report.errors.push({ step: "orphans", code: codeOf(error) }); }
   if (config.backupDestination) {
+    const key = `backup_failed:${report.at.slice(0, 10)}`;
+    let failure = null;
     try {
       report.backup = await backup({ directory, destination: config.backupDestination });
-      if (report.backup.error || report.backup.invalid?.length || report.backup.conflicts?.length) await alarm("backup_failed", `backup_failed:${report.at.slice(0, 10)}`, report.backup.error ?? (report.backup.invalid?.length ? "ARCHIVE_INVALID" : "DESTINATION_CONFLICT"));
-    } catch (error) { report.errors.push({ step: "backup", code: codeOf(error) }); await alarm("backup_failed", `backup_failed:${report.at.slice(0, 10)}`, codeOf(error)); }
+      if (report.backup.invalid?.length || report.backup.conflicts?.length) await alarm("backup_failed", key, report.backup.invalid?.length ? "ARCHIVE_INVALID" : "DESTINATION_CONFLICT");
+      if (report.backup.error) failure = report.backup.error;
+    } catch (error) { report.errors.push({ step: "backup", code: codeOf(error) }); failure = codeOf(error); }
+    if (failure === null) { if (backupStreak) backupStreak.failures = 0; }
+    else {
+      if (backupStreak) backupStreak.failures = (backupStreak.failures ?? 0) + 1;
+      const integrityAlarmed = Boolean(report.backup?.invalid?.length || report.backup?.conflicts?.length);
+      if (!integrityAlarmed && (!backupStreak || backupStreak.failures >= BACKUP_ALARM_AFTER_FAILURES)) await alarm("backup_failed", key, failure);
+    }
+    if (backupStreak) report.backupFailuresInARow = backupStreak.failures;
   } else report.backup = { configured: false };
   return report;
 }

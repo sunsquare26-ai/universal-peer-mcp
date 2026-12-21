@@ -151,6 +151,8 @@ await sweepOrphanBodies({ root: paths.root, store, alerts, graceMs: 0 }).catch((
 // Which reader has already been served which body, so a read is recorded once per reader process.
 const bodyReads = new Set(store.events.filter((row) => row.type === "inbound_body_read").map((row) => `${row.sourceSeq}|${row.readerPid}|${row.readerProcStart}`));
 let maintenance = { lastRun: null, running: false };
+// Hourly backup failures in a row, kept for the life of this daemon (src/core/maintenance.mjs).
+const backupStreak = { failures: 0 };
 // The shipped daemon installs no `onCorrelatedReply` and still does not — that hook is for a
 // process that embeds PeerCore, and it only ever sees the correlated half of the traffic. The
 // spool is first-party, loads nothing, and keeps the body of every inbound frame whether or not
@@ -691,7 +693,7 @@ async function recordBodyReads(rows, caller, method) {
 async function maintain() {
   if (maintenance.running || closing) return;
   maintenance.running = true;
-  try { const report = await runMaintenance({ root: paths.root, store, alerts, config: { ...maintenanceConfig(), backupDestination: settings.archiveBackup.value } }); maintenance.lastRun = { at: report.at, archived: report.archived.length, late: report.late.length, expired: report.expiry?.expired ?? 0, backup: report.backup?.configured ? (report.backup.error ?? "ok") : "not_configured", errors: report.errors.map((e) => `${e.step}:${e.code}`) }; }
+  try { const report = await runMaintenance({ root: paths.root, store, alerts, config: { ...maintenanceConfig(), backupDestination: settings.archiveBackup.value }, backupStreak }); maintenance.lastRun = { at: report.at, archived: report.archived.length, late: report.late.length, expired: report.expiry?.expired ?? 0, backup: report.backup?.configured ? (report.backup.error ?? "ok") : "not_configured", backupFailuresInARow: backupStreak.failures, errors: report.errors.map((e) => `${e.step}:${e.code}`) }; }
   catch (error) { maintenance.lastRun = { at: new Date().toISOString(), errors: [`maintenance:${typeof error?.code === "string" ? error.code : "FAILED"}`] }; }
   finally { maintenance.running = false; }
 }
